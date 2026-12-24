@@ -14,15 +14,25 @@ import android.provider.MediaStore;
 import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.TextView;
+import android.speech.tts.TextToSpeech;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.TextRecognition;
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import java.io.*;
 import java.net.*;
 import java.util.Enumeration;
 
 public class MainActivity extends Activity {
-    private TextView ipView, status;
+    private TextView ipView, status, ocrResult;
+    private TextToSpeech tts;
+    private volatile boolean ttsReady = false;
+    private static final Pattern ELEMENT_CODE = Pattern.compile("\\b(?:ST|ZS|PR|VZ|P|S)[\\s-]*[0-9]{1,5}[A-Z]?\\b", Pattern.CASE_INSENSITIVE);
     private ImageView preview;
-    private Button saveButton, testButton;
+    private Button saveButton, testButton, recognizeButton;
     private volatile byte[] latestFrame;
     private volatile boolean running = true;
     private ServerSocket serverSocket;
@@ -37,12 +47,21 @@ public class MainActivity extends Activity {
         preview = findViewById(R.id.preview);
         saveButton = findViewById(R.id.saveButton);
         testButton = findViewById(R.id.testButton);
+        recognizeButton = findViewById(R.id.recognizeButton);
+        ocrResult = findViewById(R.id.ocrResult);
+        tts = new TextToSpeech(this, code -> {
+            if (code == TextToSpeech.SUCCESS && tts != null) {
+                int result = tts.setLanguage(new Locale("sk", "SK"));
+                ttsReady = result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED;
+            }
+        });
 
         String ip = findIp();
         ipView.setText(ip == null ? "IP mobilu sa nenašla" : "IP MOBILU: " + ip + "   PORT: 8080");
 
         saveButton.setOnClickListener(v -> saveCurrentFrame());
         testButton.setOnClickListener(v -> selfTest());
+        recognizeButton.setOnClickListener(v -> recognizeElementCode());
         requestLanPermissionsIfNeeded();
         startServer();
         startBeacon();
@@ -165,6 +184,51 @@ public class MainActivity extends Activity {
         }
     }
 
+    // One-shot recognition: no cloud upload and no continuous recording.
+    private void recognizeElementCode() {
+        byte[] frame = latestFrame;
+        if (frame == null || frame.length == 0) {
+            ocrResult.setText("Zatiaľ nemám obraz z okuliarov. Najprv ich pripoj.");
+            return;
+        }
+        Bitmap bitmap = BitmapFactory.decodeByteArray(frame, 0, frame.length);
+        if (bitmap == null) {
+            ocrResult.setText("Prijatý obrázok sa nepodarilo dekódovať.");
+            return;
+        }
+        recognizeButton.setEnabled(false);
+        ocrResult.setText("Analyzujem poslednú snímku…");
+        com.google.mlkit.vision.text.TextRecognizer recognizer =
+                TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+        recognizer.process(InputImage.fromBitmap(bitmap, 0))
+                .addOnSuccessListener(result -> {
+                    String fullText = result.getText();
+                    Matcher match = ELEMENT_CODE.matcher(fullText.replace('\n', ' '));
+                    String message;
+                    if (match.find()) {
+                        String code = match.group().toUpperCase(Locale.ROOT)
+                                .replaceAll("[\\s-]+", "");
+                        message = "Rozpoznané označenie: " + code
+                                + ". Skontroluj podľa výkresu.";
+                    } else {
+                        String sample = fullText.trim().replace('\n', ' ');
+                        if (sample.length() > 100) sample = sample.substring(0, 100) + "…";
+                        message = sample.isEmpty()
+                                ? "Na snímke som nenašiel čitateľné označenie."
+                                : "Text: " + sample + ". Označenie dielca nepotvrdené.";
+                    }
+                    ocrResult.setText(message);
+                    if (ttsReady && tts != null) {
+                        tts.speak(message, TextToSpeech.QUEUE_FLUSH, null, "evolver_ocr");
+                    }
+                })
+                .addOnFailureListener(e -> ocrResult.setText("OCR zlyhalo: " + e.getMessage()))
+                .addOnCompleteListener(task -> {
+                    recognizeButton.setEnabled(true);
+                    recognizer.close();
+                });
+    }
+
     private String findIp() {
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -202,6 +266,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         running = false;
         beaconRunning = false;
+        if (tts != null) { tts.stop(); tts.shutdown(); }
         try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
         super.onDestroy();
     }
